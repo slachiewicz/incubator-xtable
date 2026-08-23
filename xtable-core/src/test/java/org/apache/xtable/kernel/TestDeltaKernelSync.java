@@ -77,6 +77,8 @@ import org.apache.xtable.model.storage.FileFormat;
 import org.apache.xtable.model.storage.InternalDataFile;
 import org.apache.xtable.model.storage.PartitionFileGroup;
 import org.apache.xtable.model.storage.TableFormat;
+import org.apache.xtable.model.sync.SyncResult;
+import org.apache.xtable.model.sync.SyncStatusCode;
 import org.apache.xtable.spi.sync.TableFormatSync;
 
 /**
@@ -142,9 +144,23 @@ public class TestDeltaKernelSync {
         .syncSnapshot(Collections.singletonList(conversionTarget), snapshot1);
     validateDeltaTable(basePath, new HashSet<>(Arrays.asList(dataFile1, dataFile2)));
 
-    TableFormatSync.getInstance()
-        .syncSnapshot(Collections.singletonList(conversionTarget), snapshot2);
-    validateDeltaTable(basePath, new HashSet<>(Arrays.asList(dataFile2, dataFile3)));
+    // snapshot2 carries an evolved schema. This target cannot apply a schema change to an
+    // existing table, so the sync is refused rather than committing files the table's metadata
+    // does not describe - the table is left exactly as snapshot1 wrote it.
+    Map<String, SyncResult> results =
+        TableFormatSync.getInstance()
+            .syncSnapshot(Collections.singletonList(conversionTarget), snapshot2);
+
+    SyncResult result = results.get(TableFormat.DELTA);
+    assertEquals(SyncStatusCode.ERROR, result.getTableFormatSyncStatus().getStatusCode());
+    assertTrue(
+        result
+            .getTableFormatSyncStatus()
+            .getErrorDetails()
+            .getErrorMessage()
+            .contains("source schema has evolved"),
+        "Unexpected error: " + result.getTableFormatSyncStatus().getErrorDetails());
+    validateDeltaTable(basePath, new HashSet<>(Arrays.asList(dataFile1, dataFile2)));
   }
 
   @Test
@@ -596,9 +612,23 @@ public class TestDeltaKernelSync {
         .syncSnapshot(Collections.singletonList(conversionTarget), snapshot1);
     validateDeltaTable(basePath, new HashSet<>(Arrays.asList(dataFile1, dataFile2)));
 
-    TableFormatSync.getInstance()
-        .syncSnapshot(Collections.singletonList(conversionTarget), snapshot2);
-    validateDeltaTable(basePath, new HashSet<>(Arrays.asList(dataFile2, dataFile3)));
+    // snapshot2 carries an evolved schema. This target cannot apply a schema change to an
+    // existing table, so the sync is refused rather than committing files the table's metadata
+    // does not describe - the table is left exactly as snapshot1 wrote it.
+    Map<String, SyncResult> results =
+        TableFormatSync.getInstance()
+            .syncSnapshot(Collections.singletonList(conversionTarget), snapshot2);
+
+    SyncResult result = results.get(TableFormat.DELTA);
+    assertEquals(SyncStatusCode.ERROR, result.getTableFormatSyncStatus().getStatusCode());
+    assertTrue(
+        result
+            .getTableFormatSyncStatus()
+            .getErrorDetails()
+            .getErrorMessage()
+            .contains("source schema has evolved"),
+        "Unexpected error: " + result.getTableFormatSyncStatus().getErrorDetails());
+    validateDeltaTable(basePath, new HashSet<>(Arrays.asList(dataFile1, dataFile2)));
   }
 
   private InternalSchema getInternalSchemaWithTimestampNtz() {

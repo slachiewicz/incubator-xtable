@@ -54,6 +54,9 @@ import io.delta.kernel.internal.actions.RemoveFile;
 import io.delta.kernel.internal.actions.RowBackedAction;
 import io.delta.kernel.internal.actions.SingleAction;
 import io.delta.kernel.internal.util.Utils;
+import io.delta.kernel.types.ArrayType;
+import io.delta.kernel.types.DataType;
+import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterable;
@@ -337,6 +340,31 @@ public class DeltaKernelConversionTarget implements ConversionTarget {
             + "See: https://github.com/delta-io/delta/issues/6167");
   }
 
+  private static StructType withoutMetadata(StructType type) {
+    StructType stripped = new StructType();
+    for (StructField field : type.fields()) {
+      stripped =
+          stripped.add(field.getName(), withoutMetadata(field.getDataType()), field.isNullable());
+    }
+    return stripped;
+  }
+
+  private static DataType withoutMetadata(DataType type) {
+    if (type instanceof StructType) {
+      return withoutMetadata((StructType) type);
+    } else if (type instanceof ArrayType) {
+      ArrayType arrayType = (ArrayType) type;
+      return new ArrayType(withoutMetadata(arrayType.getElementType()), arrayType.containsNull());
+    } else if (type instanceof MapType) {
+      MapType mapType = (MapType) type;
+      return new MapType(
+          withoutMetadata(mapType.getKeyType()),
+          withoutMetadata(mapType.getValueType()),
+          mapType.isValueContainsNull());
+    }
+    return type;
+  }
+
   private class TransactionState {
     private final Engine engine;
     private final long retentionInHours;
@@ -414,18 +442,24 @@ public class DeltaKernelConversionTarget implements ConversionTarget {
       TransactionBuilder txnBuilder =
           table.createTransactionBuilder(engine, "XTable Delta Sync", operation);
 
-      // LIMITATION: Schema evolution for existing tables is NOT supported in Delta Kernel 4.0.0.
-      // The withSchema() method only works during CREATE_TABLE operations. For existing tables:
-      // - AddFile/RemoveFile actions are created using the old schema from existing snapshot
-      // - If source schema has evolved (columns added/removed/type changed), the Delta table
-      //   will have mismatched metadata and data, causing query failures or incorrect results
-      // This is a known Delta Kernel limitation: https://github.com/delta-io/delta/issues/4305
       if (!tableExists) {
         txnBuilder = txnBuilder.withSchema(engine, latestSchema);
 
         if (!partitionColumns.isEmpty()) {
           txnBuilder = txnBuilder.withPartitionColumns(engine, partitionColumns);
         }
+      } else if (sourceSchemaHasEvolved()) {
+        // This target cannot evolve the schema of a table it did not just create. Delta Kernel
+        // matches fields by column mapping id and requires the physical name alongside it, but
+        // DeltaKernelSchemaExtractor rebuilds the schema from the source table and emits only the
+        // id. Committing the data files anyway would leave the table's metadata describing the old
+        // schema while the files hold the new one, so refuse the sync instead.
+        throw new NotSupportedException(
+            "The source schema has evolved, which this target cannot apply to the existing Delta"
+                + " table at "
+                + basePath
+                + ". Sync this table with the non-Kernel Delta target instead. See"
+                + " https://github.com/delta-io/delta/issues/4305.");
       }
 
       Map<String, String> tableProperties = getConfigurationsForDeltaSync();
@@ -478,6 +512,15 @@ public class DeltaKernelConversionTarget implements ConversionTarget {
       // - Operation type metadata (like DeltaOperations.Update) is simplified to
       // Operation.WRITE/CREATE_TABLE
       // - The commit timestamp is managed by Delta Kernel automatically
+    }
+
+    /**
+     * Whether the schema synced from the source differs from what the table already records.
+     * Compared without field metadata, since the column mapping ids and physical names Delta keeps
+     * there are absent from a schema rebuilt out of the source table.
+     */
+    private boolean sourceSchemaHasEvolved() {
+      return !withoutMetadata(cachedSnapshot.getSchema()).equals(withoutMetadata(latestSchema));
     }
 
     private Map<String, String> getConfigurationsForDeltaSync() {
